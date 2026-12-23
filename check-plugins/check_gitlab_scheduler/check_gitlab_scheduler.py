@@ -23,12 +23,17 @@ class StateOk(Exception):
 
 class StateWarning(Exception):
     name: str = "WARNING"
-    weight: int = 1
+    weight: int = 2
 
 
 class StateCritical(Exception):
     name: str = "CRITICAL"
-    weight: int = 2
+    weight: int = 3
+
+
+class StateUnknown(Exception):
+    name: str = "UNKNOWN"
+    weight: int = 1
 
 
 class EnvDefault(argparse.Action):
@@ -90,7 +95,7 @@ def check_gitlab_scheduler(
     if scheduler_id:
         scheduler_ids = scheduler_id.split(",")
 
-    states: list[StateOk | StateWarning | StateCritical] = []
+    states: list[StateOk | StateWarning | StateCritical | StateUnknown] = []
 
     for scheduler_data in r.json():
         if not scheduler_id or (
@@ -116,6 +121,8 @@ def check_gitlab_scheduler(
         sys.exit(2)
     if any(isinstance(s, StateWarning) for s in states):
         sys.exit(1)
+    if any(isinstance(s, StateUnknown) for s in states):
+        sys.exit(3)
 
     sys.exit(0)
 
@@ -128,7 +135,7 @@ def check_scheduler(
     scheduler_id: str,
     pending_timeout: float,
     last_run: float,
-) -> StateOk | StateWarning | StateCritical:
+) -> StateOk | StateWarning | StateCritical | StateUnknown:
     "Checks the schedule"
     url = (
         gitlab_url
@@ -147,6 +154,24 @@ def check_scheduler(
 
     last_pipeline = variables["last_pipeline"]
     description = variables["description"]  # noqa: F841
+
+    if last_pipeline is None:
+        # the schedule exists but has not started a pipeline yet
+        if variables["active"] is not True:
+            return StateWarning(
+                f"Scheduler is disabled - Pipeline: {description}, has not run yet"
+            )
+        if last_run is not None:
+            schedule_age = datetime.datetime.now(datetime.timezone.utc) - get_datetime(
+                variables["created_at"]
+            )
+            if schedule_age > datetime.timedelta(seconds=last_run):
+                return StateCritical(
+                    f"Pipeline has not run since the schedule was created"
+                    f" {schedule_age} ago - Pipeline: {description}"
+                )
+        return StateUnknown(f"Pipeline: {description}, has not run yet")
+
     status = last_pipeline["status"]
     pipeline_id = last_pipeline["id"]
     last_pipeline_creation_time = get_datetime(last_pipeline["created_at"])
